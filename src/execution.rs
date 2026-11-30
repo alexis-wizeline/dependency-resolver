@@ -1,12 +1,13 @@
 use std::{
     cmp,
     collections::{HashMap, VecDeque},
+    io,
     panic::{RefUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex,
         mpsc::{Receiver, Sender, channel},
     },
-    thread,
+    thread::{self},
 };
 
 use thiserror::Error;
@@ -61,13 +62,16 @@ pub struct ExecutionReport {
     pub worker_errors: Vec<WorkerError>,
 }
 
-pub fn execute_layer<F>(
+type Worker = Box<dyn FnOnce() + Send + 'static>;
+fn execute_layer_internal<F, S>(
     tasks: Vec<String>,
     max_workers: usize,
     task_fn: F,
+    mut spawn_fn: S,
 ) -> Result<ExecutionReport, ExecutionError>
 where
     F: Fn(&str) -> Result<(), TaskError> + Send + Sync + RefUnwindSafe + 'static,
+    S: FnMut(Worker) -> std::io::Result<thread::JoinHandle<()>>,
 {
     if max_workers == 0 {
         return Err(ExecutionError::InvalidWorkerCount);
@@ -93,15 +97,15 @@ where
 
     let mut worker_errors: Vec<WorkerError> = Vec::new();
     let shared_queue: Arc<Mutex<SharedQueue>> = Arc::new(Mutex::new(SharedQueue::new(queue)));
-    let workers: usize = cmp::min(max_workers, tasks.len());
+    let workers = cmp::min(max_workers, tasks.len());
     let mut handlers: Vec<thread::JoinHandle<()>> = vec![];
-    let task_fn: Arc<F> = Arc::new(task_fn);
+    let task_fn = Arc::new(task_fn);
     let (tx, rx): (Sender<TaskExecutionResult>, Receiver<TaskExecutionResult>) = channel();
     for _ in 0..workers {
         let shared_queue = Arc::clone(&shared_queue);
         let task_fn = Arc::clone(&task_fn);
         let worker_tx = tx.clone();
-        match thread::Builder::new().spawn(move || {
+        match spawn_fn(Box::new(move || {
             loop {
                 let next_task: Option<String> = shared_queue.lock().unwrap().queue.pop_front();
                 match next_task {
@@ -123,7 +127,7 @@ where
                     }
                 }
             }
-        }) {
+        })) {
             Ok(handler) => {
                 handlers.push(handler);
             }
@@ -172,6 +176,22 @@ where
         tasks: task_report.into_values().collect(),
         worker_errors,
     })
+}
+
+pub fn execute_layer<F>(
+    tasks: Vec<String>,
+    max_workers: usize,
+    task_fn: F,
+) -> Result<ExecutionReport, ExecutionError>
+where
+    F: Fn(&str) -> Result<(), TaskError> + Send + Sync + RefUnwindSafe + 'static,
+{
+    execute_layer_internal(
+        tasks,
+        max_workers,
+        task_fn,
+        |w: Worker| -> io::Result<thread::JoinHandle<()>> { thread::Builder::new().spawn(w) },
+    )
 }
 
 #[cfg(test)]
@@ -273,7 +293,7 @@ mod execution_test {
                 }),
                 Condvar::new(),
             ));
-            let task_gate = Arc::clone(&gate);
+            let task_gate: Arc<(Mutex<GateState>, Condvar)> = Arc::clone(&gate);
             let report = execute_layer(tasks, max_workers, move |_| {
                 let running = task_active.fetch_add(1, Ordering::SeqCst) + 1;
                 task_peak.fetch_max(running, Ordering::SeqCst);
@@ -284,7 +304,7 @@ mod execution_test {
                 if state.status == GateStatus::Waiting {
                     state.arrived += 1;
 
-                    if state.arrived == max_workers && state.status == GateStatus::Waiting {
+                    if state.arrived == max_workers {
                         state.status = GateStatus::Released;
                         cvar.notify_all();
                     } else {
@@ -302,6 +322,7 @@ mod execution_test {
                     }
                 }
 
+                drop(state);
                 task_active.fetch_sub(1, Ordering::SeqCst);
                 Ok(())
             })
@@ -318,8 +339,8 @@ mod execution_test {
             );
 
             let state = gate.0.lock().unwrap();
-            assert_eq!(state.arrived, max_workers);
             assert_eq!(state.status, GateStatus::Released);
+            assert_eq!(state.arrived, max_workers);
 
             let observed_peak = peak.load(Ordering::SeqCst);
 
@@ -422,7 +443,7 @@ mod execution_test {
         let counter = Arc::new(AtomicUsize::new(0));
         let task_counter = Arc::clone(&counter);
         let result = execute_layer(vec![], 1, move |_: &str| -> Result<(), TaskError> {
-            task_counter.fetch_add(0, Ordering::Relaxed);
+            task_counter.fetch_add(1, Ordering::Relaxed);
             Ok(())
         })
         .expect("for the executio to don't fail");
@@ -432,5 +453,121 @@ mod execution_test {
         );
         assert!(result.worker_errors.is_empty());
         assert!(result.tasks.is_empty());
+    }
+
+    #[test]
+    fn test_execute_layer_internal_report_spawn_failed() {
+        for tasks_number in [5, 10, 20] {
+            let tasks: Vec<String> = (0..tasks_number)
+                .map(|index| format!("task_{index}"))
+                .collect();
+            let task_map: HashSet<String> = (0..tasks_number)
+                .map(|index| format!("task_{index}"))
+                .collect();
+
+            let mut attemps = 0;
+            let fake_spawn = |_| {
+                attemps += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::Other, "oh no!"))
+            };
+            let counter = Arc::new(AtomicUsize::new(0));
+            let task_counter = Arc::clone(&counter);
+            let report = execute_layer_internal(
+                tasks,
+                4,
+                move |_| -> Result<(), TaskError> {
+                    task_counter.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+                fake_spawn,
+            )
+            .expect("completion");
+            assert_eq!(counter.load(Ordering::Relaxed), 0);
+            assert_eq!(attemps, 4);
+            assert_eq!(report.worker_errors.len(), 4);
+            assert!(
+                report
+                    .worker_errors
+                    .iter()
+                    .all(|err| matches!(&err, WorkerError::SpawnFailed(_)))
+            );
+            assert_eq!(report.tasks.len(), tasks_number);
+            assert!(
+                report
+                    .tasks
+                    .iter()
+                    .all(|out| task_map.contains(&out.task_id))
+            );
+            assert!(
+                report
+                    .tasks
+                    .iter()
+                    .all(|out| matches!(&out.outcome, TaskOutcome::NotStarted))
+            );
+        }
+    }
+
+    #[test]
+    fn test_execute_layer_internal_handles_the_report_with_partial_workers() {
+        for spawn_errors in [1, 2, 3] {
+            let task_number = 10;
+            let tasks: Vec<String> = (0..task_number)
+                .map(|index| format!("tasks_{index}"))
+                .collect();
+            let task_set: HashSet<String> = (0..task_number)
+                .map(|index| format!("tasks_{index}"))
+                .collect();
+
+            let workers = 4;
+            let mut attemps = 0;
+            let spawn_fn = |worker: Worker| {
+                attemps += 1;
+                if attemps <= workers - spawn_errors {
+                    return thread::Builder::new().spawn(worker);
+                }
+
+                Err(io::Error::new(io::ErrorKind::Other, "ouch"))
+            };
+            let tp_counter = Arc::new(AtomicUsize::new(0));
+            let task_tp_counter = Arc::clone(&tp_counter);
+            let report = execute_layer_internal(
+                tasks,
+                workers,
+                move |_| {
+                    task_tp_counter.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+                spawn_fn,
+            )
+            .expect("to worke with failures");
+            assert_eq!(attemps, workers);
+            assert_eq!(tp_counter.load(Ordering::Relaxed), task_set.len());
+            assert_eq!(report.worker_errors.len(), spawn_errors);
+            assert!(
+                report
+                    .worker_errors
+                    .iter()
+                    .all(|err| matches!(&err, WorkerError::SpawnFailed(_)))
+            );
+            assert!(report.tasks.iter().all(|out| {
+                task_set.contains(&out.task_id) && matches!(&out.outcome, TaskOutcome::Success)
+            }));
+        }
+    }
+
+    #[test]
+    fn test_execute_layer_internal_invalid_input_does_not_invoke_the_spawn_fn() {
+        let mut attemps = 0;
+        let report = execute_layer_internal(
+            vec!["A".to_string(), "B".to_string(), "A".to_string()],
+            2,
+            |_| Ok(()),
+            |w: Worker| {
+                attemps += 1;
+                thread::Builder::new().spawn(w)
+            },
+        );
+        assert!(report.is_err());
+        assert_eq!(attemps, 0);
     }
 }
