@@ -461,7 +461,7 @@ mod execution_test {
             let tasks: Vec<String> = (0..tasks_number)
                 .map(|index| format!("task_{index}"))
                 .collect();
-            let task_map: HashSet<String> = (0..tasks_number)
+            let task_set: HashSet<String> = (0..tasks_number)
                 .map(|index| format!("task_{index}"))
                 .collect();
 
@@ -492,12 +492,12 @@ mod execution_test {
                     .all(|err| matches!(&err, WorkerError::SpawnFailed(_)))
             );
             assert_eq!(report.tasks.len(), tasks_number);
-            assert!(
-                report
-                    .tasks
-                    .iter()
-                    .all(|out| task_map.contains(&out.task_id))
-            );
+            let mut result_task_set: HashSet<&str> = HashSet::new();
+            for task in report.tasks.iter() {
+                assert!(result_task_set.insert(&task.task_id));
+            }
+            assert_eq!(result_task_set.len(), task_set.len());
+            assert!(result_task_set.iter().all(|id| task_set.contains(*id)));
             assert!(
                 report
                     .tasks
@@ -517,6 +517,9 @@ mod execution_test {
             let task_set: HashSet<String> = (0..task_number)
                 .map(|index| format!("tasks_{index}"))
                 .collect();
+            let task_counters: HashMap<String, AtomicUsize> = (0..task_number)
+                .map(|index| (format!("tasks_{index}"), AtomicUsize::new(0)))
+                .collect();
 
             let workers = 4;
             let mut attemps = 0;
@@ -528,20 +531,21 @@ mod execution_test {
 
                 Err(io::Error::new(io::ErrorKind::Other, "ouch"))
             };
-            let tp_counter = Arc::new(AtomicUsize::new(0));
-            let task_tp_counter = Arc::clone(&tp_counter);
+            let tp_counters = Arc::new(task_counters);
+            let task_tp_counters = Arc::clone(&tp_counters);
             let report = execute_layer_internal(
                 tasks,
                 workers,
-                move |_| {
-                    task_tp_counter.fetch_add(1, Ordering::Relaxed);
+                move |id| {
+                    if let Some(counter) = task_tp_counters.get(id) {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
                     Ok(())
                 },
                 spawn_fn,
             )
             .expect("to worke with failures");
             assert_eq!(attemps, workers);
-            assert_eq!(tp_counter.load(Ordering::Relaxed), task_set.len());
             assert_eq!(report.worker_errors.len(), spawn_errors);
             assert!(
                 report
@@ -549,6 +553,12 @@ mod execution_test {
                     .iter()
                     .all(|err| matches!(&err, WorkerError::SpawnFailed(_)))
             );
+            assert!(
+                tp_counters
+                    .iter()
+                    .all(|(_, counter)| counter.load(Ordering::Relaxed) == 1)
+            );
+            assert_eq!(report.tasks.len(), task_set.len());
             assert!(report.tasks.iter().all(|out| {
                 task_set.contains(&out.task_id) && matches!(&out.outcome, TaskOutcome::Success)
             }));
@@ -568,6 +578,30 @@ mod execution_test {
             },
         );
         assert!(report.is_err());
+        assert_eq!(attemps, 0);
+
+        let report = execute_layer_internal(
+            vec!["A".to_string(), "B".to_string()],
+            0,
+            |_| Ok(()),
+            |w: Worker| {
+                attemps += 1;
+                thread::Builder::new().spawn(w)
+            },
+        );
+        assert!(report.is_err());
+        assert_eq!(attemps, 0);
+
+        let report = execute_layer_internal(
+            vec![],
+            2,
+            |_| Ok(()),
+            |w: Worker| {
+                attemps += 1;
+                thread::Builder::new().spawn(w)
+            },
+        );
+        assert!(report.is_ok());
         assert_eq!(attemps, 0);
     }
 }
