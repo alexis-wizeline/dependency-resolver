@@ -36,10 +36,50 @@ pub enum TaskOutcome {
     Unknown,
 }
 
+struct WorkerTaskResult {
+    task_id: String,
+    outcome: TaskOutcome,
+}
+
+impl WorkerTaskResult {
+    fn new(task_id: String, outcome: TaskOutcome) -> Self {
+        assert!(
+            outcome != TaskOutcome::Unknown && outcome != TaskOutcome::NotStarted,
+            "the worker can not move the the status to 'NotStarted' or 'Unknown'"
+        );
+        Self { task_id, outcome }
+    }
+}
+
 #[derive(Debug)]
 pub struct TaskExecutionResult {
     pub task_id: String,
-    pub outcome: TaskOutcome,
+    outcome: TaskOutcome,
+}
+
+impl TaskExecutionResult {
+    fn new(task_id: String) -> Self {
+        Self {
+            task_id,
+            outcome: TaskOutcome::Unknown,
+        }
+    }
+
+    pub fn outcome(&self) -> &TaskOutcome {
+        &self.outcome
+    }
+
+    fn set_outcome(&mut self, outcome: TaskOutcome) {
+        assert!(
+            self.outcome == TaskOutcome::Unknown,
+            "the current outcome status is not 'Unknown'"
+        );
+        assert!(
+            outcome != TaskOutcome::Unknown,
+            "the new outcome can not be the 'Unknown' variant"
+        );
+        self.outcome = outcome;
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -81,13 +121,7 @@ where
     let mut task_report: HashMap<&str, TaskExecutionResult> = HashMap::with_capacity(tasks.len());
     for task in tasks.iter() {
         if task_report
-            .insert(
-                task,
-                TaskExecutionResult {
-                    task_id: task.clone(),
-                    outcome: TaskOutcome::Unknown,
-                },
-            )
+            .insert(task, TaskExecutionResult::new(task.clone()))
             .is_some()
         {
             return Err(ExecutionError::DuplicatedTask(task.clone()));
@@ -100,7 +134,7 @@ where
     let workers = cmp::min(max_workers, tasks.len());
     let mut handlers: Vec<thread::JoinHandle<()>> = vec![];
     let task_fn = Arc::new(task_fn);
-    let (tx, rx): (Sender<TaskExecutionResult>, Receiver<TaskExecutionResult>) = channel();
+    let (tx, rx): (Sender<WorkerTaskResult>, Receiver<WorkerTaskResult>) = channel();
     for _ in 0..workers {
         let shared_queue = Arc::clone(&shared_queue);
         let task_fn = Arc::clone(&task_fn);
@@ -119,7 +153,7 @@ where
                             Err(_) => outcome = TaskOutcome::Panicked,
                         }
                         worker_tx
-                            .send(TaskExecutionResult { outcome, task_id })
+                            .send(WorkerTaskResult::new(task_id, outcome))
                             .unwrap();
                     }
                     None => {
@@ -141,7 +175,7 @@ where
 
     while let Ok(res) = rx.recv() {
         if let Some(report) = task_report.get_mut(res.task_id.as_str()) {
-            report.outcome = res.outcome
+            report.set_outcome(res.outcome);
         }
     }
 
@@ -166,16 +200,21 @@ where
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    for task in queue_guard.queue.iter() {
-        if let Some(report) = task_report.get_mut(task.as_str()) {
-            report.outcome = TaskOutcome::NotStarted
-        }
-    }
+    reconcile_tasks(&queue_guard.queue, &mut task_report);
 
     Ok(ExecutionReport {
         tasks: task_report.into_values().collect(),
         worker_errors,
     })
+}
+
+fn reconcile_tasks(queue: &VecDeque<String>, task_report: &mut HashMap<&str, TaskExecutionResult>) {
+    for task in queue.iter() {
+        let report = task_report
+            .get_mut(task.as_str())
+            .expect("Queue tasks must exist in the report");
+        report.set_outcome(TaskOutcome::NotStarted);
+    }
 }
 
 pub fn execute_layer<F>(
@@ -389,7 +428,7 @@ mod execution_test {
         assert_eq!(report.tasks.len(), task_count);
         for t in report.tasks.iter() {
             assert_eq!(
-                &t.outcome,
+                t.outcome(),
                 outcome_map
                     .get(&t.task_id)
                     .unwrap_or(&TaskOutcome::NotStarted)
@@ -502,7 +541,7 @@ mod execution_test {
                 report
                     .tasks
                     .iter()
-                    .all(|out| matches!(&out.outcome, TaskOutcome::NotStarted))
+                    .all(|out| matches!(&out.outcome(), TaskOutcome::NotStarted))
             );
         }
     }
@@ -560,7 +599,7 @@ mod execution_test {
             );
             assert_eq!(report.tasks.len(), task_set.len());
             assert!(report.tasks.iter().all(|out| {
-                task_set.contains(&out.task_id) && matches!(&out.outcome, TaskOutcome::Success)
+                task_set.contains(&out.task_id) && matches!(&out.outcome(), TaskOutcome::Success)
             }));
         }
     }
