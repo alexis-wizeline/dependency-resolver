@@ -643,4 +643,74 @@ mod execution_test {
         assert!(report.is_ok());
         assert_eq!(attemps, 0);
     }
+
+    #[test]
+    fn test_task_execution_result_set_outcome_can_set_valid_transitions() {
+        let mut result = TaskExecutionResult::new("A".to_string());
+        assert_eq!(result.outcome(), &TaskOutcome::Unknown);
+        result.set_outcome(TaskOutcome::Success);
+        assert_eq!(result.outcome(), &TaskOutcome::Success);
+
+        let mut result = TaskExecutionResult::new("A".to_string());
+        result.set_outcome(TaskOutcome::Panicked);
+        assert_eq!(result.outcome(), &TaskOutcome::Panicked);
+
+        let mut result = TaskExecutionResult::new("A".to_string());
+        result.set_outcome(TaskOutcome::NotStarted);
+        assert_eq!(result.outcome(), &TaskOutcome::NotStarted);
+
+        let mut result = TaskExecutionResult::new("A".to_string());
+        result.set_outcome(TaskOutcome::Failed(TaskError::FailedExecution(
+            "Just a test".to_string(),
+        )));
+        assert_eq!(
+            result.outcome(),
+            &TaskOutcome::Failed(TaskError::FailedExecution("Just a test".to_string()))
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_task_execution_result_set_outcome_fail_when_set_to_unknown() {
+        let mut result = TaskExecutionResult::new(String::from("A"));
+        result.set_outcome(TaskOutcome::Unknown);
+    }
+
+    #[test]
+    #[should_panic = "the current outcome status is not 'Unknown'"]
+    fn test_task_execution_result_set_outcome_fail_when_not_in_uknown() {
+        let mut result = TaskExecutionResult::new("A".to_string());
+        assert_eq!(result.outcome(), &TaskOutcome::Unknown);
+        result.set_outcome(TaskOutcome::Success);
+        assert_eq!(result.outcome(), &TaskOutcome::Success);
+        result.set_outcome(TaskOutcome::NotStarted);
+    }
+
+    #[test]
+    fn test_reconcile_tasks_reconcile_to_not_started_status_when_in_queue() {
+        let queue: VecDeque<String> = VecDeque::from(["A".to_string(), "C".to_string()]);
+        let mut report: HashMap<&str, TaskExecutionResult> = HashMap::from([
+            ("A", TaskExecutionResult::new("A".to_string())),
+            ("B", TaskExecutionResult::new("B".to_string())),
+            ("C", TaskExecutionResult::new("C".to_string())),
+        ]);
+
+        reconcile_tasks(&queue, &mut report);
+        assert_eq!(report["A"].outcome(), &TaskOutcome::NotStarted);
+        assert_eq!(report["C"].outcome(), &TaskOutcome::NotStarted);
+        assert_eq!(report["B"].outcome(), &TaskOutcome::Unknown);
+    }
+
+    #[test]
+    #[should_panic = "Queue tasks must exist in the report"]
+    fn test_reconcile_tasks_panics_when_task_in_queu_not_in_report() {
+        let queue: VecDeque<String> = VecDeque::from(["Z".to_string()]);
+        let mut report: HashMap<&str, TaskExecutionResult> = HashMap::from([
+            ("A", TaskExecutionResult::new("A".to_string())),
+            ("B", TaskExecutionResult::new("B".to_string())),
+            ("C", TaskExecutionResult::new("C".to_string())),
+        ]);
+
+        reconcile_tasks(&queue, &mut report);
+    }
 }
