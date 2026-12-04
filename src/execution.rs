@@ -174,9 +174,10 @@ where
     drop(tx);
 
     while let Ok(res) = rx.recv() {
-        if let Some(report) = task_report.get_mut(res.task_id.as_str()) {
-            report.set_outcome(res.outcome);
-        }
+        let report = task_report
+            .get_mut(res.task_id.as_str())
+            .expect("for a task reported by the worker to exist");
+        report.set_outcome(res.outcome);
     }
 
     for handler in handlers {
@@ -578,6 +579,8 @@ mod execution_test {
                 move |id| {
                     if let Some(counter) = task_tp_counters.get(id) {
                         counter.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        panic!("{id} does not exist in the expected tasks to be called");
                     }
                     Ok(())
                 },
@@ -670,7 +673,7 @@ mod execution_test {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic = "the new outcome can not be the 'Unknown' variant"]
     fn test_task_execution_result_set_outcome_fail_when_set_to_unknown() {
         let mut result = TaskExecutionResult::new(String::from("A"));
         result.set_outcome(TaskOutcome::Unknown);
@@ -693,12 +696,41 @@ mod execution_test {
             ("A", TaskExecutionResult::new("A".to_string())),
             ("B", TaskExecutionResult::new("B".to_string())),
             ("C", TaskExecutionResult::new("C".to_string())),
+            (
+                "D",
+                TaskExecutionResult {
+                    task_id: "D".to_string(),
+                    outcome: TaskOutcome::Success,
+                },
+            ),
+            (
+                "E",
+                TaskExecutionResult {
+                    task_id: "E".to_string(),
+                    outcome: TaskOutcome::Failed(TaskError::FailedExecution(
+                        "just because".to_string(),
+                    )),
+                },
+            ),
+            (
+                "F",
+                TaskExecutionResult {
+                    task_id: "F".to_string(),
+                    outcome: TaskOutcome::Panicked,
+                },
+            ),
         ]);
 
         reconcile_tasks(&queue, &mut report);
         assert_eq!(report["A"].outcome(), &TaskOutcome::NotStarted);
         assert_eq!(report["C"].outcome(), &TaskOutcome::NotStarted);
         assert_eq!(report["B"].outcome(), &TaskOutcome::Unknown);
+        assert_eq!(report["D"].outcome(), &TaskOutcome::Success);
+        assert_eq!(
+            report["E"].outcome(),
+            &TaskOutcome::Failed(TaskError::FailedExecution("just because".to_string()))
+        );
+        assert_eq!(report["F"].outcome(), &TaskOutcome::Panicked);
     }
 
     #[test]
