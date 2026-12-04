@@ -1,7 +1,6 @@
 use std::{
     cmp,
     collections::{HashMap, VecDeque},
-    io,
     panic::{RefUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex,
@@ -226,18 +225,16 @@ pub fn execute_layer<F>(
 where
     F: Fn(&str) -> Result<(), TaskError> + Send + Sync + RefUnwindSafe + 'static,
 {
-    execute_layer_internal(
-        tasks,
-        max_workers,
-        task_fn,
-        |w: Worker| -> io::Result<thread::JoinHandle<()>> { thread::Builder::new().spawn(w) },
-    )
+    execute_layer_internal(tasks, max_workers, task_fn, |w: Worker| {
+        thread::Builder::new().spawn(w)
+    })
 }
 
 #[cfg(test)]
 mod execution_test {
     use std::{
         collections::HashSet,
+        io,
         sync::{
             Condvar,
             atomic::{AtomicUsize, Ordering},
@@ -744,5 +741,37 @@ mod execution_test {
         ]);
 
         reconcile_tasks(&queue, &mut report);
+    }
+
+    #[test]
+    fn test_worker_task_result_can_be_initialized_with_valid_outcomes() {
+        let task_id = String::from("A");
+        let result = WorkerTaskResult::new(task_id.clone(), TaskOutcome::Success);
+        assert_eq!(result.task_id, task_id);
+        assert_eq!(result.outcome, TaskOutcome::Success);
+        let result = WorkerTaskResult::new(task_id.clone(), TaskOutcome::Panicked);
+        assert_eq!(result.task_id, task_id);
+        assert_eq!(result.outcome, TaskOutcome::Panicked);
+        let result = WorkerTaskResult::new(
+            task_id.clone(),
+            TaskOutcome::Failed(TaskError::FailedExecution("error out".to_string())),
+        );
+        assert_eq!(result.task_id, task_id);
+        assert_eq!(
+            result.outcome,
+            TaskOutcome::Failed(TaskError::FailedExecution("error out".to_string()))
+        )
+    }
+
+    #[test]
+    #[should_panic = "the worker can not move the the status to 'NotStarted' or 'Unknown'"]
+    fn test_worker_task_result_panics_whne_init_with_unknown_variant() {
+        WorkerTaskResult::new("X".to_string(), TaskOutcome::Unknown);
+    }
+
+    #[test]
+    #[should_panic = "the worker can not move the the status to 'NotStarted' or 'Unknown'"]
+    fn test_worker_task_result_panics_whne_init_with_not_started_variant() {
+        WorkerTaskResult::new("X".to_string(), TaskOutcome::NotStarted);
     }
 }
