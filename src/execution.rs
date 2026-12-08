@@ -677,11 +677,9 @@ mod execution_test {
         assert_eq!(spawn_attemps, 1);
         assert_eq!(counter.load(Ordering::Relaxed), 0);
         assert_eq!(report.worker_errors.len(), 1);
-        assert!(
-            report
-                .worker_errors
-                .iter()
-                .all(|err| matches!(err, &WorkerError::Panicked(_)))
+        assert_eq!(
+            report.worker_errors,
+            vec![WorkerError::Panicked("I just panicked".to_string())]
         );
         assert_eq!(report.tasks.len(), task_set.len());
         for result_task in report.tasks.iter() {
@@ -692,12 +690,6 @@ mod execution_test {
             assert_eq!(result_task.outcome(), &TaskOutcome::NotStarted);
             task_set.insert(result_task.task_id.clone(), 1);
         }
-        assert!(
-            report
-                .tasks
-                .iter()
-                .all(|res| matches!(res.outcome(), &TaskOutcome::NotStarted))
-        );
     }
 
     #[test]
@@ -738,26 +730,23 @@ mod execution_test {
         .expect("to not fail");
 
         assert_eq!(attemps, workers);
-        assert_eq!(report.worker_errors.len(), 1);
-        assert!(
-            report
-                .worker_errors
-                .iter()
-                .all(|e| matches!(e, &WorkerError::Panicked(_)))
+        assert_eq!(
+            report.worker_errors,
+            vec![WorkerError::Panicked("sorry i just die".to_string())]
         );
-        assert!(report.tasks.iter().all(|result| {
-            let counter = counters
-                .get(&result.task_id)
-                .expect("for the task to exist in tghe counters");
-            let executed = counter.load(Ordering::Relaxed);
-            matches!(executed, 1)
-        }));
+        assert_eq!(report.tasks.len(), counters.iter().len());
         assert!(
-            report
-                .tasks
+            counters
                 .iter()
-                .all(|res| matches!(res.outcome(), &TaskOutcome::Success))
+                .all(|(_, counter)| matches!(counter.load(Ordering::Relaxed), 1))
         );
+
+        let mut reported_set: HashSet<&str> = HashSet::new();
+        for reported_task in report.tasks.iter() {
+            assert!(reported_set.insert(&reported_task.task_id));
+            assert!(counters.contains_key(&reported_task.task_id));
+            assert_eq!(reported_task.outcome(), &TaskOutcome::Success);
+        }
     }
 
     #[test]
