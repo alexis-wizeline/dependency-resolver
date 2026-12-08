@@ -645,6 +645,122 @@ mod execution_test {
     }
 
     #[test]
+    fn test_execute_layer_internal_handles_unexpected_worker_all_termination() {
+        let tasks_num = 5;
+        let tasks: Vec<String> = (0..tasks_num)
+            .map(|index| format!("task_{index}"))
+            .collect();
+        let mut task_set: HashMap<String, usize> = (0..tasks_num)
+            .map(|index| (format!("task_{index}"), 0))
+            .collect();
+
+        let mut spawn_attemps = 0;
+        let counter = Arc::new(AtomicUsize::new(0));
+        let task_counter = Arc::clone(&counter);
+        let report = execute_layer_internal(
+            tasks,
+            1,
+            move |_| {
+                task_counter.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            |worker: Worker| {
+                spawn_attemps += 1;
+                drop(worker);
+                thread::Builder::new().spawn(|| {
+                    panic!("I just panicked");
+                })
+            },
+        )
+        .expect("a report");
+
+        assert_eq!(spawn_attemps, 1);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        assert_eq!(report.worker_errors.len(), 1);
+        assert!(
+            report
+                .worker_errors
+                .iter()
+                .all(|err| matches!(err, &WorkerError::Panicked(_)))
+        );
+        assert_eq!(report.tasks.len(), task_set.len());
+        for result_task in report.tasks.iter() {
+            let counter = task_set
+                .get(&result_task.task_id)
+                .expect("for the task to exist in  the set");
+            assert_eq!(*counter, 0);
+            assert_eq!(result_task.outcome(), &TaskOutcome::NotStarted);
+            task_set.insert(result_task.task_id.clone(), 1);
+        }
+        assert!(
+            report
+                .tasks
+                .iter()
+                .all(|res| matches!(res.outcome(), &TaskOutcome::NotStarted))
+        );
+    }
+
+    #[test]
+    fn test_execute_layer_internal_set_handles_unexpected_worker_partial_termination() {
+        let task_num = 10;
+        let tasks: Vec<String> = (0..task_num).map(|i| format!("task_{i}")).collect();
+        let mut task_counters: HashMap<String, AtomicUsize> = HashMap::new();
+        for task in tasks.iter() {
+            task_counters.insert(task.clone(), AtomicUsize::new(0));
+        }
+
+        let counters = Arc::new(task_counters);
+        let task_counters = Arc::clone(&counters);
+        let workers = 2;
+        let mut attemps = 0;
+        let report = execute_layer_internal(
+            tasks,
+            workers,
+            move |task_id| {
+                if let Some(counter) = task_counters.get(task_id) {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    panic!("expect {task_id} to exist in the counters");
+                }
+                Ok(())
+            },
+            |worker| {
+                attemps += 1;
+                if attemps < workers {
+                    drop(worker);
+                    return thread::Builder::new().spawn(|| {
+                        panic!("sorry i just die");
+                    });
+                }
+                thread::Builder::new().spawn(worker)
+            },
+        )
+        .expect("to not fail");
+
+        assert_eq!(attemps, workers);
+        assert_eq!(report.worker_errors.len(), 1);
+        assert!(
+            report
+                .worker_errors
+                .iter()
+                .all(|e| matches!(e, &WorkerError::Panicked(_)))
+        );
+        assert!(report.tasks.iter().all(|result| {
+            let counter = counters
+                .get(&result.task_id)
+                .expect("for the task to exist in tghe counters");
+            let executed = counter.load(Ordering::Relaxed);
+            matches!(executed, 1)
+        }));
+        assert!(
+            report
+                .tasks
+                .iter()
+                .all(|res| matches!(res.outcome(), &TaskOutcome::Success))
+        );
+    }
+
+    #[test]
     fn test_task_execution_result_set_outcome_can_set_valid_transitions() {
         let mut result = TaskExecutionResult::new("A".to_string());
         assert_eq!(result.outcome(), &TaskOutcome::Unknown);
