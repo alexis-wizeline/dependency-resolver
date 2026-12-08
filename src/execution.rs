@@ -650,8 +650,8 @@ mod execution_test {
         let tasks: Vec<String> = (0..tasks_num)
             .map(|index| format!("task_{index}"))
             .collect();
-        let mut task_set: HashMap<String, usize> = (0..tasks_num)
-            .map(|index| (format!("task_{index}"), 0))
+        let task_set: HashSet<String> = (0..tasks_num)
+            .map(|index| format!("task_{index}"))
             .collect();
 
         let mut spawn_attemps = 0;
@@ -682,13 +682,11 @@ mod execution_test {
             vec![WorkerError::Panicked("I just panicked".to_string())]
         );
         assert_eq!(report.tasks.len(), task_set.len());
+        let mut reported_set: HashSet<&str> = HashSet::new();
         for result_task in report.tasks.iter() {
-            let counter = task_set
-                .get(&result_task.task_id)
-                .expect("for the task to exist in  the set");
-            assert_eq!(*counter, 0);
+            assert!(reported_set.insert(&result_task.task_id));
+            assert!(task_set.contains(&result_task.task_id));
             assert_eq!(result_task.outcome(), &TaskOutcome::NotStarted);
-            task_set.insert(result_task.task_id.clone(), 1);
         }
     }
 
@@ -833,6 +831,20 @@ mod execution_test {
             &TaskOutcome::Failed(TaskError::FailedExecution("just because".to_string()))
         );
         assert_eq!(report["F"].outcome(), &TaskOutcome::Panicked);
+    }
+
+    #[test]
+    #[should_panic = "the current outcome status is not 'Unknown'"]
+    fn test_reconcile_tasks_only_panic_when_status_is_not_unkwnow_and_still_in_queue() {
+        let queue: VecDeque<String> = VecDeque::from(["A".to_string()]);
+        let mut report: HashMap<&str, TaskExecutionResult> = HashMap::from([(
+            "A",
+            TaskExecutionResult {
+                task_id: "A".to_string(),
+                outcome: TaskOutcome::Success,
+            },
+        )]);
+        reconcile_tasks(&queue, &mut report);
     }
 
     #[test]
