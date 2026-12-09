@@ -551,9 +551,6 @@ mod execution_test {
             let tasks: Vec<String> = (0..task_number)
                 .map(|index| format!("tasks_{index}"))
                 .collect();
-            let task_set: HashSet<String> = (0..task_number)
-                .map(|index| format!("tasks_{index}"))
-                .collect();
             let task_counters: HashMap<String, AtomicUsize> = (0..task_number)
                 .map(|index| (format!("tasks_{index}"), AtomicUsize::new(0)))
                 .collect();
@@ -595,12 +592,15 @@ mod execution_test {
             assert!(
                 tp_counters
                     .iter()
-                    .all(|(_, counter)| counter.load(Ordering::Relaxed) == 1)
+                    .all(|(_, counter)| matches!(counter.load(Ordering::Relaxed), 1))
             );
-            assert_eq!(report.tasks.len(), task_set.len());
-            assert!(report.tasks.iter().all(|out| {
-                task_set.contains(&out.task_id) && matches!(&out.outcome(), TaskOutcome::Success)
-            }));
+            assert_eq!(report.tasks.len(), tp_counters.len());
+            let mut reported_set: HashSet<&str> = HashSet::new();
+            for reported_task in report.tasks.iter() {
+                assert!(reported_set.insert(&reported_task.task_id));
+                assert!(tp_counters.contains_key(&reported_task.task_id));
+                assert_eq!(reported_task.outcome(), &TaskOutcome::Success)
+            }
         }
     }
 
